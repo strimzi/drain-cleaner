@@ -22,6 +22,9 @@ import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -44,6 +47,9 @@ public class ValidatingWebhook {
     @ConfigProperty(name = "strimzi.deny.eviction.status.code", defaultValue = "500")
     int denyEvictionStatusCode;
 
+    @ConfigProperty(name = "strimzi.deny.eviction.min.pod.age.seconds", defaultValue = "0")
+    int minPodAgeSeconds;
+
     @ConfigProperty(name = "strimzi.drain.namespaces")
     Optional<String> drainNamespaces;
 
@@ -59,14 +65,20 @@ public class ValidatingWebhook {
 
     // Parametrized constructor => used in tests
     public ValidatingWebhook(KubernetesClient client, boolean denyEviction) {
-        this(client, denyEviction, 500);
+        this(client, denyEviction, 500, 0);
     }
 
     // Parametrized constructor with configurable deny eviction status code => used in tests
     public ValidatingWebhook(KubernetesClient client, boolean denyEviction, int denyEvictionStatusCode) {
+        this(client, denyEviction, denyEvictionStatusCode, 0);
+    }
+
+    // Parametrized constructor with configurable deny eviction status code and min pod age => used in tests
+    public ValidatingWebhook(KubernetesClient client, boolean denyEviction, int denyEvictionStatusCode, int minPodAgeSeconds) {
         this.client = client;
         this.denyEviction = denyEviction;
         this.denyEvictionStatusCode = denyEvictionStatusCode;
+        this.minPodAgeSeconds = minPodAgeSeconds;
         this.drainNamespaces = Optional.empty();
         initializeNamespaces();
     }
@@ -76,6 +88,7 @@ public class ValidatingWebhook {
         this.client = client;
         this.denyEviction = denyEviction;
         this.denyEvictionStatusCode = 500;
+        this.minPodAgeSeconds = 0;
         this.drainNamespaces = Optional.ofNullable(drainNamespaces);
         initializeNamespaces();
     }
@@ -168,17 +181,7 @@ public class ValidatingWebhook {
                         LOG.info("Received eviction webhook for Pod {} in namespace {}", name, namespace);
 
                         if (matchingUuid(eviction.uid(), pod.getMetadata().getUid())) {
-                            annotatePodForRestart(pod, request.getDryRun());
-
-                            // The Pod should be rolled by the Strimzi Cluster Operator
-                            //     => depending on the configuration, we deny or allow the eviction
-                            if (denyEviction) {
-                                LOG.info("Denying request for eviction of Pod {} in namespace {}", name, namespace);
-                                return denyRequest(request);
-                            } else {
-                                LOG.info("Allowing request for eviction of Pod {} in namespace {}", name, namespace);
-                                return allowRequest(request);
-                            }
+                            return handlePodEviction(request, eviction, pod, name, namespace);
                         }
                     } else {
                         LOG.info("Received eviction event which does not match any relevant pods.");
@@ -193,6 +196,59 @@ public class ValidatingWebhook {
 
         // Does not seem like a request for us, but we will allow it if some other tool makes some sense of it
         return allowRequest(request);
+    }
+
+    private AdmissionReview handlePodEviction(AdmissionRequest request, EvictionRequest eviction, Pod pod, String name, String namespace) {
+        if (isStaleRetryForRecentlyCreatedPod(eviction, pod)) {
+            LOG.info("Denying stale eviction request for recently created Pod {} in namespace {}", name, namespace);
+            return denyRecentlyCreatedPodRequest(request);
+        }
+
+        annotatePodForRestart(pod, request.getDryRun());
+
+        // The Pod should be rolled by the Strimzi Cluster Operator
+        //     => depending on the configuration, we deny or allow the eviction
+        if (denyEviction) {
+            LOG.info("Denying request for eviction of Pod {} in namespace {}", name, namespace);
+            return denyRequest(request);
+        } else {
+            LOG.info("Allowing request for eviction of Pod {} in namespace {}", name, namespace);
+            return allowRequest(request);
+        }
+    }
+
+    private boolean isStaleRetryForRecentlyCreatedPod(EvictionRequest eviction, Pod pod) {
+        if (!denyEviction || eviction.uid() != null || minPodAgeSeconds <= 0) {
+            return false;
+        }
+        if (isAlreadyAnnotatedForRestart(pod)) {
+            return false;
+        }
+
+        String creationTimestamp = pod.getMetadata() != null ? pod.getMetadata().getCreationTimestamp() : null;
+        if (creationTimestamp == null || creationTimestamp.isEmpty()) {
+            return false;
+        }
+
+        try {
+            long ageSeconds = Duration.between(Instant.parse(creationTimestamp), Instant.now()).getSeconds();
+            if (ageSeconds < minPodAgeSeconds) {
+                LOG.info("Pod {} in namespace {} was created {}s ago (minimum age {}s), ignoring stale eviction request",
+                        pod.getMetadata().getName(), pod.getMetadata().getNamespace(), ageSeconds, minPodAgeSeconds);
+                return true;
+            }
+        } catch (DateTimeParseException e) {
+            LOG.warn("Failed to parse creationTimestamp {} for Pod {} in namespace {}",
+                    creationTimestamp, pod.getMetadata().getName(), pod.getMetadata().getNamespace(), e);
+        }
+
+        return false;
+    }
+
+    private boolean isAlreadyAnnotatedForRestart(Pod pod) {
+        return pod.getMetadata() != null
+                && pod.getMetadata().getAnnotations() != null
+                && "true".equals(pod.getMetadata().getAnnotations().get("strimzi.io/manual-rolling-update"));
     }
 
     private AdmissionReview allowRequest(AdmissionRequest request) {
@@ -210,6 +266,16 @@ public class ValidatingWebhook {
                     .withUid(request.getUid())
                     .withAllowed(false)
                     .withStatus(new StatusBuilder().withCode(denyEvictionStatusCode).withMessage("The pod will be rolled by the Strimzi Cluster Operator").build())
+                .endResponse()
+                .build();
+    }
+
+    private AdmissionReview denyRecentlyCreatedPodRequest(AdmissionRequest request) {
+        return new AdmissionReviewBuilder()
+                .withNewResponse()
+                    .withUid(request.getUid())
+                    .withAllowed(false)
+                    .withStatus(new StatusBuilder().withCode(404).withReason("NotFound").withMessage("The pod was recently created and should not be evicted").build())
                 .endResponse()
                 .build();
     }

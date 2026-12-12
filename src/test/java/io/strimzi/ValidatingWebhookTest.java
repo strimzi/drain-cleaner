@@ -22,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.time.Instant;
 import java.util.Collections;
 import java.util.Map;
 
@@ -622,5 +623,152 @@ public class ValidatingWebhookTest {
         when(podResource.get()).thenReturn(currentPod);
         when(podResource.patch(podCaptor.capture())).thenReturn(new Pod());
         return podCaptor;
+    }
+
+    @Test
+    public void testEvictionDeniedOnRecentlyCreatedPod() {
+        final Map<String, String> labels = Map.of(
+                "strimzi.io/kind", "Kafka",
+                "strimzi.io/name", "my-cluster-kafka"
+        );
+        Pod recentPod = new PodBuilder(mockedPod(false, labels))
+                .editMetadata()
+                    .withCreationTimestamp(Instant.now().minusSeconds(5).toString())
+                .endMetadata()
+                .build();
+        when(podResource.get()).thenReturn(recentPod);
+
+        ValidatingWebhook webhook = new ValidatingWebhook(client, true, 429, 30);
+        AdmissionReview reviewResponse = webhook.webhook(reviewRequest(false, labels));
+
+        assertThat(reviewResponse.getResponse().getUid(), is("SOME-UUID"));
+        assertThat(reviewResponse.getResponse().getAllowed(), is(false));
+        assertThat(reviewResponse.getResponse().getStatus().getCode(), is(404));
+        assertThat(reviewResponse.getResponse().getStatus().getReason(), is("NotFound"));
+        assertThat(reviewResponse.getResponse().getStatus().getMessage(), is("The pod was recently created and should not be evicted"));
+        verify(podResource, times(1)).get();
+        verify(podResource, never()).patch((Pod) any());
+    }
+
+    @Test
+    public void testEvictionOnOlderPod() {
+        final Map<String, String> labels = Map.of(
+                "strimzi.io/kind", "Kafka",
+                "strimzi.io/name", "my-cluster-kafka"
+        );
+        Pod olderPod = new PodBuilder(mockedPod(false, labels))
+                .editMetadata()
+                    .withCreationTimestamp(Instant.now().minusSeconds(120).toString())
+                .endMetadata()
+                .build();
+        ArgumentCaptor<Pod> podCaptor = stubPodGetAndPatch(olderPod);
+
+        ValidatingWebhook webhook = new ValidatingWebhook(client, true, 429, 30);
+        AdmissionReview reviewResponse = webhook.webhook(reviewRequest(false, labels));
+
+        assertThat(reviewResponse.getResponse().getUid(), is("SOME-UUID"));
+        assertThat(reviewResponse.getResponse().getAllowed(), is(false));
+        assertThat(reviewResponse.getResponse().getStatus().getCode(), is(429));
+        assertThat(reviewResponse.getResponse().getStatus().getMessage(), is("The pod will be rolled by the Strimzi Cluster Operator"));
+        verify(podResource, times(1)).get();
+        verify(podResource, times(1)).patch((Pod) any());
+        assertThat(podCaptor.getValue().getMetadata().getAnnotations().get("strimzi.io/manual-rolling-update"), is("true"));
+    }
+
+    @Test
+    public void testEvictionOnRecentlyCreatedPodWithMatchingUid() {
+        final Map<String, String> labels = Map.of(
+                "strimzi.io/kind", "Kafka",
+                "strimzi.io/name", "my-cluster-kafka"
+        );
+        Pod recentPod = new PodBuilder(mockedPod(false, labels))
+                .editMetadata()
+                    .withCreationTimestamp(Instant.now().minusSeconds(5).toString())
+                .endMetadata()
+                .build();
+        ArgumentCaptor<Pod> podCaptor = stubPodGetAndPatch(recentPod);
+
+        ValidatingWebhook webhook = new ValidatingWebhook(client, true, 429, 30);
+        AdmissionReview reviewResponse = webhook.webhook(reviewRequest(false, labels, "POD-UID"));
+
+        assertThat(reviewResponse.getResponse().getUid(), is("SOME-UUID"));
+        assertThat(reviewResponse.getResponse().getAllowed(), is(false));
+        assertThat(reviewResponse.getResponse().getStatus().getCode(), is(429));
+        assertThat(reviewResponse.getResponse().getStatus().getMessage(), is("The pod will be rolled by the Strimzi Cluster Operator"));
+        verify(podResource, times(1)).get();
+        verify(podResource, times(1)).patch((Pod) any());
+        assertThat(podCaptor.getValue().getMetadata().getAnnotations().get("strimzi.io/manual-rolling-update"), is("true"));
+    }
+
+    @Test
+    public void testEvictionOnRecentlyCreatedPodWhenMinAgeDisabled() {
+        final Map<String, String> labels = Map.of(
+                "strimzi.io/kind", "Kafka",
+                "strimzi.io/name", "my-cluster-kafka"
+        );
+        Pod recentPod = new PodBuilder(mockedPod(false, labels))
+                .editMetadata()
+                    .withCreationTimestamp(Instant.now().minusSeconds(5).toString())
+                .endMetadata()
+                .build();
+        ArgumentCaptor<Pod> podCaptor = stubPodGetAndPatch(recentPod);
+
+        ValidatingWebhook webhook = new ValidatingWebhook(client, true, 429);
+        AdmissionReview reviewResponse = webhook.webhook(reviewRequest(false, labels));
+
+        assertThat(reviewResponse.getResponse().getUid(), is("SOME-UUID"));
+        assertThat(reviewResponse.getResponse().getAllowed(), is(false));
+        assertThat(reviewResponse.getResponse().getStatus().getCode(), is(429));
+        assertThat(reviewResponse.getResponse().getStatus().getMessage(), is("The pod will be rolled by the Strimzi Cluster Operator"));
+        verify(podResource, times(1)).get();
+        verify(podResource, times(1)).patch((Pod) any());
+        assertThat(podCaptor.getValue().getMetadata().getAnnotations().get("strimzi.io/manual-rolling-update"), is("true"));
+    }
+
+    @Test
+    public void testEvictionOnRecentlyCreatedAlreadyAnnotatedPod() {
+        final Map<String, String> labels = Map.of(
+                "strimzi.io/kind", "Kafka",
+                "strimzi.io/name", "my-cluster-kafka"
+        );
+        Pod recentPod = new PodBuilder(mockedPod(true, labels))
+                .editMetadata()
+                    .withCreationTimestamp(Instant.now().minusSeconds(5).toString())
+                .endMetadata()
+                .build();
+        when(podResource.get()).thenReturn(recentPod);
+
+        ValidatingWebhook webhook = new ValidatingWebhook(client, true, 429, 30);
+        AdmissionReview reviewResponse = webhook.webhook(reviewRequest(false, labels));
+
+        assertThat(reviewResponse.getResponse().getUid(), is("SOME-UUID"));
+        assertThat(reviewResponse.getResponse().getAllowed(), is(false));
+        assertThat(reviewResponse.getResponse().getStatus().getCode(), is(429));
+        assertThat(reviewResponse.getResponse().getStatus().getMessage(), is("The pod will be rolled by the Strimzi Cluster Operator"));
+        verify(podResource, times(1)).get();
+        verify(podResource, never()).patch((Pod) any());
+    }
+
+    @Test
+    public void testEvictionOnRecentlyCreatedPodWhenAllowingEviction() {
+        final Map<String, String> labels = Map.of(
+                "strimzi.io/kind", "Kafka",
+                "strimzi.io/name", "my-cluster-kafka"
+        );
+        Pod recentPod = new PodBuilder(mockedPod(false, labels))
+                .editMetadata()
+                    .withCreationTimestamp(Instant.now().minusSeconds(5).toString())
+                .endMetadata()
+                .build();
+        ArgumentCaptor<Pod> podCaptor = stubPodGetAndPatch(recentPod);
+
+        ValidatingWebhook webhook = new ValidatingWebhook(client, false, 429, 30);
+        AdmissionReview reviewResponse = webhook.webhook(reviewRequest(false, labels));
+
+        assertThat(reviewResponse.getResponse().getUid(), is("SOME-UUID"));
+        assertThat(reviewResponse.getResponse().getAllowed(), is(true));
+        verify(podResource, times(1)).get();
+        verify(podResource, times(1)).patch((Pod) any());
+        assertThat(podCaptor.getValue().getMetadata().getAnnotations().get("strimzi.io/manual-rolling-update"), is("true"));
     }
 }

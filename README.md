@@ -130,6 +130,10 @@ An explicit `webhook.namespaceSelector: {}` matches all namespaces. Neither over
 When the eviction request is denied, the Drain Cleaner returns an HTTP error status code to Kubernetes. By default, it returns `500`.
 If a different status code works better with the tooling used by your Kubernetes cluster, you can edit the `Deployment` by setting the `STRIMZI_DENY_EVICTION_STATUS_CODE` environment variable.
 
+When using `STRIMZI_DENY_EVICTION_STATUS_CODE=429`, drain tooling that retries evictions by pod name without setting `deleteOptions.preconditions.uid` (such as `kubectl drain` or GKE node pool upgrades) can send a stale eviction retry to a newly created replacement pod after Strimzi Cluster Operator rolls it.
+You can opt in to ignoring UID-less eviction requests for recently created unannotated pods by setting the `STRIMZI_DENY_EVICTION_MIN_POD_AGE_SECONDS` environment variable to a positive number of seconds (default `0`, disabled).
+When enabled and an unannotated pod is younger than this threshold, Drain Cleaner skips annotating it and denies the eviction with HTTP `404` (`NotFound`) so the drain loop exits cleanly after the single roll.
+
 
 ### On OpenShift
 
