@@ -1,0 +1,68 @@
+suite: strimzi drain cleaner network policy
+release:
+  name: strimzi-drain-cleaner
+  namespace: release-namespace
+templates:
+  - 056-NetworkPolicy.yaml
+tests:
+  - it: should not create a NetworkPolicy by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should not create a NetworkPolicy for an empty peer list
+    set:
+      networkPolicy.webhookPortPeers: []
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should not create a NetworkPolicy when the section is unset
+    set:
+      networkPolicy: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should only allow ingress from the configured peers on TCP port 8443
+    set:
+      nameOverride: custom-drain-cleaner
+      namespace.name: custom-namespace
+      networkPolicy.webhookPortPeers:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              component: kube-apiserver
+        - ipBlock:
+            cidr: 192.0.2.0/24
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: metadata.namespace
+          value: custom-namespace
+      - equal:
+          path: spec
+          value:
+            podSelector:
+              matchLabels:
+                app: custom-drain-cleaner
+            policyTypes:
+              - Ingress
+            ingress:
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: kube-system
+                    podSelector:
+                      matchLabels:
+                        component: kube-apiserver
+                  - ipBlock:
+                      cidr: 192.0.2.0/24
+                ports:
+                  - protocol: TCP
+                    port: 8443

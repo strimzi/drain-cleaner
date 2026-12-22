@@ -217,6 +217,7 @@ For the full default configuration, check the [`values.yaml` file](./values.yaml
 | `namespace.extraLabels`            | Extra labels to add to the namespace                                                                                                                                                                             | `{}`                                                                                                                |
 | `podDisruptionBudget.create`       | Specifies whether a pod disruption budget should be created for the Drain Cleaner Pod                                                                                                                            | `false`                                                                                                             |
 | `podDisruptionBudget.minAvailable` | The minimum number of available Drain Cleaner Pods for the pod disruption budget                                                                                                                                 | `1`                                                                                                                 |
+| `networkPolicy.webhookPortPeers`   | List of Kubernetes NetworkPolicy peers allowed to reach the webhook on TCP port 8443. No policy is created when the list is empty.                                                                                | `[]`                                                                                                                |
 | `args`                             | Override the container arguments of the Drain Cleaner container                                                                                                                                                  | `[/opt/strimzi/bin/drain_cleaner_run.sh]`                                                                           |
 | `resources`                        | Configures resources for the Drain Cleaner Pod                                                                                                                                                                   | `{}`                                                                                                                |
 | `tmpDirSizeLimit`                  | Size limit for the `/tmp` emptyDir volume; empty string = no limit                                                                                                                                               | `5Mi`                                                                                                               |
@@ -245,3 +246,18 @@ Specify each parameter using the `--set key=value[,key=value]` argument to `helm
 ```bash
 $ helm install my-strimzi-drain-cleaner --set replicaCount=2 oci://quay.io/strimzi-helm/strimzi-drain-cleaner
 ```
+
+### Restricting webhook ingress
+
+Set `networkPolicy.webhookPortPeers` in your Helm values to enable the ingress NetworkPolicy. For example:
+
+```yaml
+networkPolicy:
+  webhookPortPeers:
+    - ipBlock:
+        cidr: 192.0.2.0/24 # Replace with the source CIDR for API server traffic in your cluster.
+```
+
+The policy allows only TCP port 8443 from the listed peers and does not allow ingress to port 8080. It does not restrict egress.
+Make sure the peers match the Kubernetes API server traffic as seen by your network plugin so the API server can still reach the webhook.
+The network plugin must support NetworkPolicy enforcement. Kubernetes NetworkPolicies are additive, so other policies can still allow traffic, and traffic from the pod's own node (including kubelet health probes) is not blocked.

@@ -45,6 +45,11 @@ podDisruptionBudget:
   create: false
   minAvailable: 1
 
+networkPolicy:
+  # NetworkPolicy peers allowed to reach the webhook on TCP port 8443.
+  # A non-empty list enables an ingress policy that does not allow access to port 8080.
+  webhookPortPeers: []
+
 args:
   - /opt/strimzi/bin/drain_cleaner_run.sh
 
